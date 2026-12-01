@@ -497,6 +497,30 @@ const lmsChannel = name => {
 };
 const LMS_KEY = { 'LINE MAN': 'lm', 'Shopee': 'sp', 'LINE MAN/Shopee': 'lmsMix' };
 
+// เมนูราคา Grab = เมนูที่อยู่ในหมวดหมู่ที่มี emoji ในชื่อ (เช่น "☕กาแฟ", "🥪 แซนวิช 🥪") · หมวดไม่มี emoji = ราคาหน้าร้าน
+const EMOJI_RE = /\p{Extended_Pictographic}/u;
+function buildPriceTier() {
+  const invC = [captures.queryInvSpuListManage && captures.queryInvSpuListManage.todayResponse,
+                captures.queryInvSpuListManage && captures.queryInvSpuListManage.response]
+    .find(a => a && a.data && (a.data.list || a.data.records));
+  const seen = {};   // ชื่อสินค้า → { grab: bool, counter: bool }
+  ((invC && (invC.data.list || invC.data.records)) || []).forEach(it => {
+    if (!it || !it.productName || it.productType === 'METERIAL' || !it.categoryName) return;
+    const n = String(it.productName).trim(), g = EMOJI_RE.test(String(it.categoryName));
+    seen[n] = seen[n] || { grab: false, counter: false }; seen[n][g ? 'grab' : 'counter'] = true;
+  });
+  // คืนค่า 'grab' / 'counter' / null (ไม่รู้ หรือชื่อซ้ำอยู่ทั้งสองแบบ → ไม่เตือน กันเตือนผิด)
+  const tierOf = name => {
+    const raw = String(name || '').trim();
+    for (const n of [raw, raw.replace(/\s*-\s*[^-]*$/, '').trim()]) {
+      const x = seen[n]; if (!x) continue;
+      return x.grab && !x.counter ? 'grab' : x.counter && !x.grab ? 'counter' : null;
+    }
+    return null;
+  };
+  return { tierOf, size: Object.keys(seen).length };
+}
+
 async function collectNerd27(ctx, range) {
   // 1) รายการบิลทั้งหมดของวัน (แบ่งหน้า)
   const bills = [];
@@ -598,6 +622,7 @@ async function collectNerd27(ctx, range) {
     menu.push({ ch: pf.includes('GRAB') ? 'Grab' : (pf === 'POS' || !pf ? 'หน้าร้าน' : pf), name: nm, qty: q, amt: r2(amt(it.salesPrice)) });
   });
   // ย้ายเมนูของบิล LINE MAN/Shopee ออกจาก "หน้าร้าน" ไปเป็นช่องทางของตัวเอง (รายงานรายสินค้าของ GPOS รวมไว้เป็น POS)
+  const tier = buildPriceTier(), mis = [];   // mis = คีย์ผิดที่น่าจะเกิด (ขึ้นเตือนในสรุป LINE)
   if (lmsBills.length) {
     const lm = {};
     for (const b of lmsBills) {
@@ -607,6 +632,7 @@ async function collectNerd27(ctx, range) {
           if (l.isRefund) return;
           const nm = String(l.orderDetailName || l.spuName || ''), q = Number(l.quantity || 0);
           const a = (l.actualAmount !== undefined && l.actualAmount !== null && l.actualAmount !== '') ? amt(l.actualAmount) : amt(l.price) * q;
+          if (tier.tierOf(l.spuName || nm) === 'counter' && q > 0) mis.push({ kind: 'lmsCounter', ch: b._lmsCh, name: nm, qty: q });
           const key = b._lmsCh + '\u0000' + nm;
           if (!lm[key]) lm[key] = { ch: b._lmsCh, name: nm, qty: 0, amt: 0 }; lm[key].qty += q; lm[key].amt += a;
         });
@@ -623,6 +649,10 @@ async function collectNerd27(ctx, range) {
       '·', Object.values(lm).map(x => '[' + x.ch + '] ' + x.name + ' ×' + x.qty).join(', '));
   }
 
+  // 4.5) บิลหน้าร้านที่มีเมนูราคา Grab → น่าจะเป็นออเดอร์ LINE MAN/Shopee ที่กดปุ่มจ่ายผิด (เงินสด/โอน)
+  menu.forEach(m => { if (m.ch === 'หน้าร้าน' && m.qty > 0 && tier.tierOf(m.name) === 'grab') mis.push({ kind: 'counterGrab', name: m.name, qty: m.qty }); });
+  log('ตรวจคีย์ผิด: รู้หมวดหมู่ ' + tier.size + ' เมนู · พบ ' + mis.length + ' รายการ', mis.map(x => x.kind + ':' + x.name + ' ×' + x.qty).join(', '));
+
   // 5) รายชื่อเมนูทั้งหมดใน GPOS (ไว้หาเมนูที่ไม่เคยขาย) — จากรายการสินค้า ไม่เอาวัตถุดิบ (METERIAL)
   const invC = [captures.queryInvSpuListManage && captures.queryInvSpuListManage.todayResponse,
                 captures.queryInvSpuListManage && captures.queryInvSpuListManage.response]
@@ -631,7 +661,7 @@ async function collectNerd27(ctx, range) {
     .filter(it => it && it.productName && it.productType !== 'METERIAL').map(it => String(it.productName).trim()))] : [];
 
   const date = new Date(range.startTime + TZ_OFFSET_MS).toISOString().slice(0, 10);
-  const out = { date, gpos: Object.assign({}, money, c, { free }), menu, catalog, freeItems, bills: bills.length };
+  const out = { date, gpos: Object.assign({}, money, c, { free }), menu, catalog, freeItems, mis, bills: bills.length };
   log('NerdDoc 2027:', JSON.stringify(out.gpos), '| ฟรี:', freeItems.join(', ') || '-');
   return out;
 }
@@ -730,6 +760,13 @@ async function buildMessage27(ctx, cap, range, n27) {
       }
     }
   } else alerts.push('ยังไม่ปิดยอด');
+
+  // คีย์ผิดใน GPOS (เมนูราคาไม่ตรงกับช่องทาง)
+  const mis = (n27 && n27.mis) || [];
+  const lmsC = mis.filter(x => x.kind === 'lmsCounter'), ctrG = mis.filter(x => x.kind === 'counterGrab');
+  const lst = a => a.slice(0, 5).map(x => x.name + ' ×' + x.qty + (x.ch ? ' (' + x.ch + ')' : '')).join(', ') + (a.length > 5 ? ' …+' + (a.length - 5) : '');
+  if (lmsC.length) alerts.push('ออเดอร์ LINE MAN/Shopee คีย์เมนูราคาหน้าร้าน: ' + lst(lmsC) + ' → ต้องใช้เมนูที่มี emoji');
+  if (ctrG.length) alerts.push('บิลหน้าร้านมีเมนูราคา Grab: ' + lst(ctrG) + ' → ออเดอร์ delivery กดปุ่มจ่ายผิด หรือคีย์เมนูผิด?');
 
   const oos = (sum && sum.oos) || [];
   if (oos.length) alerts.push('น้องแจ้งของหมด ' + oos.length + ' อย่าง: ' + oos.slice(0, 10).join(', ') + (oos.length > 10 ? ' …+' + (oos.length - 10) : ''));
