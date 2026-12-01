@@ -260,7 +260,8 @@ async function main() {
 
     // ---------- 6) เขียนจำนวนสินค้าลง NerdDoc — เฉพาะรอบเปิดร้าน (WRITE_SHEET=1, ทุก 30 นาที 07:30–15:30) ----------
     if (process.env.WRITE_SHEET === '1') {
-      await pushNerdFill(captures, range);
+      // NerdDoc_BACKUP (2026) เลิกใช้ตั้งแต่ 1 ธ.ค. 2026 → ไม่เขียนจำนวนแก้วลงไฟล์เก่าแล้ว (ใช้ NerdDoc 2027 อย่างเดียว)
+      // await pushNerdFill(captures, range);
       if (nerd27) await pushNerd27(nerd27);
     } else {
       log('ข้ามเขียน NerdDoc (WRITE_SHEET != 1)');
