@@ -460,7 +460,11 @@ function patchBody(obj, f) {
 // รูปแบบดูจากหน้าเว็บจริง (พ.ย. 2026)
 const DEFAULT_BODY = {
   queryStoreSalesSettledDetailReport: { startTime: 0, endTime: 0, startHour: -1, endHour: -1, pageSize: 200, pageNum: 1, storeId: STORE },
-  queryStoreOrderSettledInfo: { orderId: '', storeId: STORE }
+  queryStoreOrderSettledInfo: { orderId: '', storeId: STORE },
+  // ใบคืนเงิน (หน้า สรุปยอดขายตามใบเสร็จ > ใบคืนเงิน) — ช่วงเวลาได้ไม่เกิน ~1 เดือนต่อครั้ง
+  queryStoreSalesRefundDetailReport: { startTime: 0, endTime: 0, startHour: -1, endHour: -1, pageSize: 200, pageNum: 1, storeId: STORE },
+  // รายละเอียดใบคืนเงิน (returnOrderDetails[]: orderDetailName, spuName, quantity, actualAmount)
+  queryStoreOrderRefundInfo: { orderId: '', storeId: STORE, returnOrderId: '' }
 };
 
 // ถ้าไม่มีแม่แบบของ service นี้ → สร้างจากแม่แบบของ querySalesItemReport (envelope/headers/token ชุดเดียวกัน แค่เปลี่ยนชื่อ service)
@@ -496,6 +500,36 @@ const lmsChannel = name => {
   return isLm && isSp ? 'LINE MAN/Shopee' : isLm ? 'LINE MAN' : isSp ? 'Shopee' : null;
 };
 const LMS_KEY = { 'LINE MAN': 'lm', 'Shopee': 'sp', 'LINE MAN/Shopee': 'lmsMix' };
+
+// ---------- ใบคืนเงิน ----------
+// รายการบิล (queryStoreSalesSettledDetailReport) ยังนับบิลที่คืนเงินแล้วเต็มยอด (ไม่มีธงบอก) → ต้องหักเอง
+// ส่วนรายงานรายสินค้า (querySalesItemReport) หักคืนเงินให้แล้ว (จำนวนแก้ว/เมนูถูกอยู่แล้ว)
+async function fetchRefunds(ctx, start, end) {
+  const out = [];
+  for (let pg = 1; pg <= 5; pg++) {
+    const j = await replayWith(ctx, 'queryStoreSalesRefundDetailReport', (k, v) => {
+      const isT = /^\d{12,}$/.test(String(v));
+      if (/^(start|begin)/i.test(k) && (isT || v === 0)) return typeof v === 'string' ? String(start) : start;
+      if (/^end/i.test(k) && (isT || v === 0)) return typeof v === 'string' ? String(end) : end;
+      if (/pageSize/i.test(k)) return 200;
+      if (/pageNum|^current$|^page$/i.test(k)) return pg;
+      if (k === 'storeId') return STORE;
+    });
+    const list = (j && j.data && (j.data.list || j.data.records)) || [];
+    out.push(...list);
+    if (list.length < 200) break;
+  }
+  // นับตามเวลาที่คืนเงิน (เงินออกจากร้านวันนั้น) · ข้ามใบที่ยอด 0
+  return out.filter(r => (!r.returnTime || (r.returnTime >= start && r.returnTime <= end)))
+    .map(r => {
+      const pays = (r.payMethodInfo && r.payMethodInfo.length) ? r.payMethodInfo : [{ payMethodName: r.payMethodName, amount: r.realAmount || r.amount }];
+      return { r, pays, sum: pays.reduce((x, p) => x + amt(p.amount), 0) };
+    })
+    .filter(x => x.sum > 0.009);
+}
+const isGrabRow = (r, pays) => /grab/i.test(String(r.platform || '') + ' ' + String(r.subPlatform || '') + ' ' + pays.map(p => p.payMethodName).join(' '));
+// ยอดคืนเงินแบบเดียวกับยอดขาย (Grab หักค่าจัดส่ง) ใช้กับยอดเทียบสัปดาห์ก่อน
+const refundsTotal = rfs => rfs.reduce((t, x) => t + (isGrabRow(x.r, x.pays) ? Math.max(0, x.sum - amt(x.r.deliveryFee)) : x.sum), 0);
 
 // เมนูราคา Grab = เมนูที่อยู่ในหมวดหมู่ที่มี emoji ในชื่อ (เช่น "☕กาแฟ", "🥪 แซนวิช 🥪") · หมวดไม่มี emoji = ราคาหน้าร้าน
 const EMOJI_RE = /\p{Extended_Pictographic}/u;
@@ -570,6 +604,41 @@ async function collectNerd27(ctx, range) {
       else money.other += a;
     });
   });
+  // 2.5) หักใบคืนเงินของวันนี้ ตามวิธีชำระ/ช่องทางเดิม
+  let refunds = [];
+  try { refunds = await fetchRefunds(ctx, range.startTime, range.endTime); }
+  catch (e) { log('ดึงใบคืนเงินไม่ได้:', e.message); }
+  const billById = {}; bills.forEach(b => { billById[b.orderId] = b; });
+  const billSum = b => ((b.payMethodInfo && b.payMethodInfo.length) ? b.payMethodInfo : [{ amount: b.realAmount || b.amount }]).reduce((x, p) => x + amt(p.amount), 0);
+  const fullRefund = {};   // orderId → true (คืนทั้งบิล)
+  money.refund = 0; money.refundN = 0;
+  refunds.forEach(({ r, pays, sum }) => {
+    const orig = billById[r.orderId], full = !orig || sum >= billSum(orig) - 0.009;
+    if (full && orig) fullRefund[r.orderId] = true;
+    money.refund += sum; money.refundN++;
+    const lp = pays.find(p => LMS_RE.test(String(p.payMethodName || '')));
+    if (lp) {
+      const k = LMS_KEY[lmsChannel(lp.payMethodName) || 'LINE MAN/Shopee'];
+      money[k] -= sum; money.lms -= sum;
+      if (full) { money[k + 'N'] = Math.max(0, money[k + 'N'] - 1); money.lmsN = Math.max(0, money.lmsN - 1); }
+      return;
+    }
+    if (isGrabRow(r, pays)) {
+      money.grab -= Math.max(0, sum - amt(r.deliveryFee));
+      if (full) money.grabN = Math.max(0, money.grabN - 1);
+      return;
+    }
+    pays.forEach(p => {
+      const n = String(p.payMethodName || '').toLowerCase(), a = amt(p.amount);
+      if (n.includes('cash') || n.includes('เงินสด')) money.cash -= a;
+      else if (n.includes('promptpay') || n.includes('พร้อมเพย์')) money.pp -= a;
+      else if (n.includes('โอน')) money.tr -= a;
+      else money.other -= a;
+    });
+  });
+  if (refunds.length) log('NerdDoc 2027: ใบคืนเงิน', refunds.length, 'ใบ =', r2(money.refund), '·',
+    refunds.map(x => x.r.orderId + ' ' + x.pays.map(p => p.payMethodName + ' ' + amt(p.amount)).join('+')).join(', '));
+
   Object.keys(money).forEach(k => { if (!/N$/.test(k)) money[k] = r2(money[k]); });
 
   // 3) แก้วฟรี (เฉพาะบิลหน้าร้าน) — เปิดดูทุกบิลที่จ่ายจริงน้อยกว่าราคาเต็ม (ส่วนลด/คูปอง/โปร) แล้วนับบรรทัดที่
@@ -582,6 +651,7 @@ async function collectNerd27(ctx, range) {
   const discBills = bills.filter(b => {
     const pays = (b.payMethodInfo || []).map(p => p.payMethodName).join(' ');
     if (/grab/i.test(String(b.platform || '') + ' ' + String(b.subPlatform || '') + ' ' + pays) || LMS_RE.test(pays)) return false;
+    if (fullRefund[b.orderId]) return false;                 // คืนเงินทั้งบิลแล้ว → ไม่นับแก้วฟรี
     const paid = (b.payMethodInfo && b.payMethodInfo.length) ? b.payMethodInfo.reduce((t, p) => t + amt(p.amount), 0) : amt(b.realAmount);
     return amt(b.discountAmount) > 0 || amt(b.realAmount) < amt(b.amount) - 0.009 || paid < amt(b.amount) - 0.009 || promoKeys(b);
   });
@@ -625,13 +695,32 @@ async function collectNerd27(ctx, range) {
   const tier = buildPriceTier(), mis = [];   // mis = คีย์ผิดที่น่าจะเกิด (ขึ้นเตือนในสรุป LINE)
   if (lmsBills.length) {
     const lm = {};
+    // ใบคืนเงินของบิล LINE MAN/Shopee วันนี้ → หักจำนวนเมนูออก (รายงานรายสินค้าหักไปแล้ว ต้องให้ตรงกัน)
+    const lmsRefundQty = {};
+    for (const x of refunds.filter(x => x.pays.some(p => LMS_RE.test(String(p.payMethodName || ''))))) {
+      try {
+        const j = await replayWith(ctx, 'queryStoreOrderRefundInfo', (k) => {
+          if (/^orderId$/i.test(k)) return x.r.orderId;
+          if (/returnOrderId/i.test(k)) return x.r.returnOrderId;
+        });
+        const d = j && j.data, rows = Array.isArray(d) ? d : d ? [d] : [];
+        rows.forEach(rr => (rr.returnOrderDetails || []).forEach(l => {
+          const key = x.r.orderId + '\u0000' + String(l.orderDetailName || l.spuName || '');
+          lmsRefundQty[key] = (lmsRefundQty[key] || 0) + Number(l.quantity || 0);
+        }));
+      } catch (e) { log('  อ่านใบคืนเงิน ' + x.r.orderId + ' ไม่ได้:', e.message); }
+    }
     for (const b of lmsBills) {
+      if (fullRefund[b.orderId]) continue;                    // คืนทั้งบิล → ไม่นับเมนู
       try {
         const j = await replayWith(ctx, 'queryStoreOrderSettledInfo', (k) => { if (/orderId/i.test(k)) return b.orderId; });
         ((j && j.data && j.data.orderDetail) || []).forEach(l => {
           if (l.isRefund) return;
-          const nm = String(l.orderDetailName || l.spuName || ''), q = Number(l.quantity || 0);
-          const a = (l.actualAmount !== undefined && l.actualAmount !== null && l.actualAmount !== '') ? amt(l.actualAmount) : amt(l.price) * q;
+          const nm = String(l.orderDetailName || l.spuName || ''), q0 = Number(l.quantity || 0);
+          const rq = Math.min(q0, lmsRefundQty[b.orderId + '\u0000' + nm] || 0), q = q0 - rq;
+          if (rq) lmsRefundQty[b.orderId + '\u0000' + nm] -= rq;
+          if (q <= 0) return;
+          const a0 = (l.actualAmount !== undefined && l.actualAmount !== null && l.actualAmount !== '') ? amt(l.actualAmount) : amt(l.price) * q0, a = q0 ? a0 * q / q0 : 0;
           if (tier.tierOf(l.spuName || nm) === 'counter' && q > 0) mis.push({ kind: 'lmsCounter', ch: b._lmsCh, name: nm, qty: q });
           const key = b._lmsCh + '\u0000' + nm;
           if (!lm[key]) lm[key] = { ch: b._lmsCh, name: nm, qty: 0, amt: 0 }; lm[key].qty += q; lm[key].amt += a;
@@ -661,7 +750,8 @@ async function collectNerd27(ctx, range) {
     .filter(it => it && it.productName && it.productType !== 'METERIAL').map(it => String(it.productName).trim()))] : [];
 
   const date = new Date(range.startTime + TZ_OFFSET_MS).toISOString().slice(0, 10);
-  const out = { date, gpos: Object.assign({}, money, c, { free }), menu, catalog, freeItems, mis, bills: bills.length };
+  const out = { date, gpos: Object.assign({}, money, c, { free }), menu, catalog, freeItems, mis, refunds: refunds.length,
+    bills: bills.length - Object.keys(fullRefund).length };   // ไม่นับบิลที่คืนเงินทั้งบิล
   log('NerdDoc 2027:', JSON.stringify(out.gpos), '| ฟรี:', freeItems.join(', ') || '-');
   return out;
 }
@@ -715,8 +805,10 @@ async function gposSalesFor(ctx, start, end) {
     bills.push(...list);
     if (list.length < 200) break;
   }
-  const t = billsTotal(bills);
-  log('ยอดสัปดาห์ก่อน (วันเดียวกัน):', bills.length, 'บิล =', t);
+  let rf = 0;
+  try { rf = refundsTotal(await fetchRefunds(ctx, start, end)); } catch (e) { log('ดึงใบคืนเงินสัปดาห์ก่อนไม่ได้:', e.message); }
+  const t = r2(billsTotal(bills) - rf);
+  log('ยอดสัปดาห์ก่อน (วันเดียวกัน):', bills.length, 'บิล − คืนเงิน', r2(rf), '=', t);
   return bills.length ? t : null;
 }
 
@@ -824,6 +916,7 @@ async function buildMessage27(ctx, cap, range, n27) {
   // 3) รายละเอียด
   L.push(LINE);
   if (n27) {
+    if (Number(g.refundN || 0) > 0) L.push('↩️ คืนเงิน ' + g.refundN + ' บิล ฿' + B(g.refund) + ' (หักออกจากยอดแล้ว)');
     L.push('💳 เงินสด ' + B(g.cash) + ' · โอน ' + B((g.pp || 0) + (g.tr || 0)) + ' · Grab ' + B(g.grab) + ' (' + (g.grabN || 0) + ')');
     L.push('   LINE MAN ' + (sv ? B(lm) + ' (' + (N(sv.lmN) || 0) + ')' : '—') + ' · Shopee ' + (sv ? B(sp) + ' (' + (N(sv.spN) || 0) + ')' : '—'));
   }
