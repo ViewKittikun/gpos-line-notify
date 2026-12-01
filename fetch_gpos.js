@@ -487,6 +487,14 @@ async function replayWith(ctx, svc, patcher) {
 const amt = x => Number(x && typeof x === 'object' ? x.amount : x || 0) / 1000;   // GPOS เก็บเงินเป็น 1/1000 บาท
 const r2  = n => Math.round(n * 100) / 100;
 const LMS_RE = /line\s*man|lineman|shopee|ไลน์แมน|ช้อปปี้/i;
+// ช่องทางของบิล LINE MAN/Shopee จากชื่อปุ่มชำระเงิน
+//   ตั้งแต่ 1 ธ.ค. 2026: ปุ่ม "LINE MAN" และ "Shopee Food" แยกกัน
+//   5–30 พ.ย. 2026: ปุ่มเดียว "Lineman+Shopee" (แยกไม่ได้ → 'LINE MAN/Shopee')
+const lmsChannel = name => {
+  const n = String(name || ''), isLm = /line\s*man|lineman|ไลน์แมน/i.test(n), isSp = /shopee|ช้อปปี้/i.test(n);
+  return isLm && isSp ? 'LINE MAN/Shopee' : isLm ? 'LINE MAN' : isSp ? 'Shopee' : null;
+};
+const LMS_KEY = { 'LINE MAN': 'lm', 'Shopee': 'sp', 'LINE MAN/Shopee': 'lmsMix' };
 
 async function collectNerd27(ctx, range) {
   // 1) รายการบิลทั้งหมดของวัน (แบ่งหน้า)
@@ -507,13 +515,17 @@ async function collectNerd27(ctx, range) {
   log('NerdDoc 2027: บิลวันนี้', bills.length, 'ใบ');
 
   // 2) เงินแยกวิธีชำระ (จาก payMethodInfo ของแต่ละบิล)
-  const money = { cash: 0, pp: 0, tr: 0, grab: 0, other: 0, grabN: 0, lms: 0, lmsN: 0 };
+  // lms/lmsN = รวม LINE MAN + Shopee (ใช้ต่อเหมือนเดิม) · lm/sp = แยกแอป · lmsMix = บิลปุ่มเก่าที่รวมกัน
+  const money = { cash: 0, pp: 0, tr: 0, grab: 0, other: 0, grabN: 0, lms: 0, lmsN: 0, lm: 0, lmN: 0, sp: 0, spN: 0, lmsMix: 0, lmsMixN: 0 };
   const lmsBills = [];
   bills.forEach(b => {
     const pays = (b.payMethodInfo && b.payMethodInfo.length) ? b.payMethodInfo : [{ payMethodName: b.payMethodName, amount: b.realAmount || b.amount }];
-    // LINE MAN / Shopee: กดจ่ายด้วยปุ่ม "LINE MAN · Shopee" ใน GPOS (เริ่ม 5 พ.ย. 2026) ราคาเป็นราคาในแอป
-    if (pays.some(p => LMS_RE.test(String(p.payMethodName || '')))) {
-      money.lmsN++; money.lms += pays.reduce((s, p) => s + amt(p.amount), 0); lmsBills.push(b); return;
+    // LINE MAN / Shopee: น้องคีย์ใน GPOS ด้วยเมนูราคา Grab (มี emoji) แล้วจ่ายด้วยปุ่มของแอปนั้น
+    const lp = pays.find(p => LMS_RE.test(String(p.payMethodName || '')));
+    if (lp) {
+      const ch = lmsChannel(lp.payMethodName) || 'LINE MAN/Shopee', k = LMS_KEY[ch], s = pays.reduce((x, p) => x + amt(p.amount), 0);
+      money.lmsN++; money.lms += s; money[k + 'N']++; money[k] += s;
+      b._lmsCh = ch; lmsBills.push(b); return;
     }
     const isGrab = /grab/i.test(String(b.platform || '') + ' ' + String(b.subPlatform || '') + ' ' + pays.map(p => p.payMethodName).join(' '));
     if (isGrab) {
@@ -533,7 +545,7 @@ async function collectNerd27(ctx, range) {
       else money.other += a;
     });
   });
-  Object.keys(money).forEach(k => { if (k !== 'grabN' && k !== 'lmsN') money[k] = r2(money[k]); });
+  Object.keys(money).forEach(k => { if (!/N$/.test(k)) money[k] = r2(money[k]); });
 
   // 3) แก้วฟรี (เฉพาะบิลหน้าร้าน) — เปิดดูทุกบิลที่จ่ายจริงน้อยกว่าราคาเต็ม (ส่วนลด/คูปอง/โปร) แล้วนับบรรทัดที่
   //    (ก) จ่ายจริงเป็น 0 ทั้งที่ราคาเต็ม > 0  หรือ  (ข) ส่วนลด = ราคาเต็มพอดี (เป็นจำนวนเต็มแก้ว)
@@ -594,17 +606,20 @@ async function collectNerd27(ctx, range) {
           if (l.isRefund) return;
           const nm = String(l.orderDetailName || l.spuName || ''), q = Number(l.quantity || 0);
           const a = (l.actualAmount !== undefined && l.actualAmount !== null && l.actualAmount !== '') ? amt(l.actualAmount) : amt(l.price) * q;
-          if (!lm[nm]) lm[nm] = { qty: 0, amt: 0 }; lm[nm].qty += q; lm[nm].amt += a;
+          const key = b._lmsCh + '\u0000' + nm;
+          if (!lm[key]) lm[key] = { ch: b._lmsCh, name: nm, qty: 0, amt: 0 }; lm[key].qty += q; lm[key].amt += a;
         });
       } catch (e) { log('  อ่านบิล LINE MAN/Shopee ' + b.orderId + ' ไม่ได้:', e.message); }
     }
-    Object.keys(lm).forEach(nm => {
-      const st = menu.find(m => m.ch === 'หน้าร้าน' && m.name === nm);
-      if (st) { const ratio = st.qty ? Math.min(1, lm[nm].qty / st.qty) : 0; st.amt = r2(st.amt * (1 - ratio)); st.qty = Math.max(0, st.qty - lm[nm].qty); }
-      menu.push({ ch: 'LINE MAN/Shopee', name: nm, qty: lm[nm].qty, amt: r2(lm[nm].amt) });
+    Object.values(lm).forEach(x => {
+      const st = menu.find(m => m.ch === 'หน้าร้าน' && m.name === x.name);
+      if (st) { const ratio = st.qty ? Math.min(1, x.qty / st.qty) : 0; st.amt = r2(st.amt * (1 - ratio)); st.qty = Math.max(0, st.qty - x.qty); }
+      menu.push({ ch: x.ch, name: x.name, qty: x.qty, amt: r2(x.amt) });
     });
     for (let i = menu.length - 1; i >= 0; i--) if (!menu[i].qty) menu.splice(i, 1);
-    log('NerdDoc 2027: LINE MAN/Shopee ใน GPOS', lmsBills.length, 'บิล =', r2(money.lms), '·', Object.keys(lm).map(n => n + ' ×' + lm[n].qty).join(', '));
+    log('NerdDoc 2027: LINE MAN/Shopee ใน GPOS', lmsBills.length, 'บิล =', r2(money.lms),
+      '(LINE MAN ' + money.lm + ' ×' + money.lmN + ' · Shopee ' + money.sp + ' ×' + money.spN + (money.lmsMixN ? ' · ปุ่มรวมเดิม ' + money.lmsMix + ' ×' + money.lmsMixN : '') + ')',
+      '·', Object.values(lm).map(x => '[' + x.ch + '] ' + x.name + ' ×' + x.qty).join(', '));
   }
 
   // 5) รายชื่อเมนูทั้งหมดใน GPOS (ไว้หาเมนูที่ไม่เคยขาย) — จากรายการสินค้า ไม่เอาวัตถุดิบ (METERIAL)
@@ -704,8 +719,15 @@ async function buildMessage27(ctx, cap, range, n27) {
     };
     diff('เงินสด', N(sv.cashCount), n27 ? g.cash : null);
     diff('เงินโอน', N(sv.trReal) === null ? null : N(sv.trReal) - (N(sv.grabTP) || 0), n27 ? (g.pp || 0) + (g.tr || 0) : null);
-    if (gLms > 0 && Math.abs(gLms - (lm + sp)) >= 1)
-      alerts.push('LINE MAN/Shopee ใน GPOS ' + B(gLms) + ' ≠ น้องกรอก ' + B(lm + sp));
+    if (gLms > 0) {
+      if (Number(g.lmsMixN || 0) > 0) {
+        // มีบิลปุ่มรวมเดิม → เทียบได้แค่ยอดรวม
+        if (Math.abs(gLms - (lm + sp)) >= 1) alerts.push('LINE MAN/Shopee ใน GPOS ' + B(gLms) + ' ≠ น้องกรอก ' + B(lm + sp));
+      } else {
+        if (Math.abs(Number(g.lm || 0) - lm) >= 1) alerts.push('LINE MAN ใน GPOS ' + B(g.lm) + ' (' + (g.lmN || 0) + ') ≠ น้องกรอก ' + B(lm) + ' (' + (N(sv.lmN) || 0) + ')');
+        if (Math.abs(Number(g.sp || 0) - sp) >= 1) alerts.push('Shopee ใน GPOS ' + B(g.sp) + ' (' + (g.spN || 0) + ') ≠ น้องกรอก ' + B(sp) + ' (' + (N(sv.spN) || 0) + ')');
+      }
+    }
   } else alerts.push('ยังไม่ปิดยอด');
 
   const oos = (sum && sum.oos) || [];
@@ -734,7 +756,9 @@ async function buildMessage27(ctx, cap, range, n27) {
   L.push(LINE);
   const sub = [];
   if (n27) sub.push(n27.bills + ' บิล');
-  if (gLms > 0) sub.push('รวม LINE MAN/Shopee ' + B(gLms) + ' (' + (g.lmsN || 0) + ')');
+  if (gLms > 0) sub.push(Number(g.lmsMixN || 0) > 0
+    ? 'รวม LINE MAN/Shopee ' + B(gLms) + ' (' + (g.lmsN || 0) + ')'
+    : 'รวม LINE MAN ' + B(g.lm) + ' (' + (g.lmN || 0) + ') · Shopee ' + B(g.sp) + ' (' + (g.spN || 0) + ')');
   else if (lm || sp) sub.push('GPOS ' + B(gposTotal) + ' + LINE MAN/Shopee ' + B(lm + sp));
   if (sub.length) L.push(sub.join(' · '));
   const cmp = [];
