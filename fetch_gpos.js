@@ -850,6 +850,13 @@ async function buildMessage27(ctx, cap, range, n27) {
   if (lmsC.length) alerts.push('ออเดอร์ LINE MAN/Shopee คีย์เมนูราคาหน้าร้าน: ' + lst(lmsC) + ' → ต้องใช้เมนูที่มี emoji');
   if (ctrG.length) alerts.push('บิลหน้าร้านมีเมนูราคา Grab: ' + lst(ctrG) + ' → ออเดอร์ delivery กดปุ่มจ่ายผิด หรือคีย์เมนูผิด?');
 
+  // ปรับจำนวน (ของที่ทำจริงแต่ไม่ได้คีย์ใน GPOS) — แจ้งเจ้าของทุกครั้ง
+  const ADJ = [['aCold', 'cold', 'แก้วเย็น'], ['aHot', 'hot', 'แก้วร้อน'], ['aFree', 'free', 'แก้วฟรี'], ['aCake', 'cake', 'เค้ก'],
+               ['aSandwich', 'sandwich', 'แซนวิช'], ['aToast', 'toast', 'โทส'], ['aWrap', 'wrap', 'แรป'], ['aSalad', 'salad', 'สลัด']];
+  const adjOf = k => (sv && sv[k] !== '' && sv[k] != null) ? Math.round(Number(sv[k]) || 0) : 0;
+  const adjList = ADJ.filter(([k]) => adjOf(k)).map(([k, gk, l]) => l + ' ' + (adjOf(k) > 0 ? '+' : '') + adjOf(k) + ' (GPOS ' + (g[gk] || 0) + ' → ' + ((g[gk] || 0) + adjOf(k)) + ')');
+  if (adjList.length) alerts.push('ปรับจำนวน' + (sv.aBy ? ' โดย ' + sv.aBy : '') + ': ' + adjList.join(', '));
+
   const oos = (sum && sum.oos) || [];
   if (oos.length) alerts.push('น้องแจ้งของหมด ' + oos.length + ' อย่าง: ' + oos.slice(0, 10).join(', ') + (oos.length > 10 ? ' …+' + (oos.length - 10) : ''));
   const invCand = [cap.queryInvSpuListManage && cap.queryInvSpuListManage.todayResponse, cap.queryInvSpuListManage && cap.queryInvSpuListManage.response]
@@ -929,7 +936,10 @@ async function buildMessage27(ctx, cap, range, n27) {
     L.push('🏆 ขายดี');
     top.forEach(([k, v], i) => L.push('   ' + (i + 1) + '. ' + k + ' ' + v));
   }
-  if (n27) L.push('🥤 เย็น ' + (g.cold || 0) + ' · ☕ ร้อน ' + (g.hot || 0) + ' · 🎁 ฟรี ' + (g.free || 0) + ' (รวม ' + ((g.cold || 0) + (g.hot || 0)) + ' แก้ว)');
+  if (n27) {
+    const ec = (g.cold || 0) + adjOf('aCold'), eh = (g.hot || 0) + adjOf('aHot'), ef = (g.free || 0) + adjOf('aFree');
+    L.push('🥤 เย็น ' + ec + ' · ☕ ร้อน ' + eh + ' · 🎁 ฟรี ' + ef + ' (รวม ' + (ec + eh) + ' แก้ว' + (adjOf('aCold') || adjOf('aHot') ? ' รวมที่ปรับแล้ว' : '') + ')');
+  }
   return L.join('\n');
 }
 
