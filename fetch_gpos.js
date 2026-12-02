@@ -56,7 +56,18 @@ function todayRangeBangkok() {
 async function main() {
   if (!USER || !PASS) throw new Error('ต้องตั้ง env GPOS_USER และ GPOS_PASS');
 
-  const browser = await chromium.launch({ args: ['--no-sandbox'] });
+  // ใช้ Google Chrome ที่เครื่อง GitHub ติดตั้งไว้แล้ว (ไม่ต้องโหลดเบราว์เซอร์ → เร็วขึ้น ~20 วิ)
+  // ถ้าเปิดไม่ได้ (ไม่มี Chrome / เวอร์ชันไม่เข้ากัน) → ติดตั้ง Chromium ของ Playwright แล้วใช้ตัวนั้นแทน
+  let browser;
+  try {
+    browser = await chromium.launch({ channel: 'chrome', args: ['--no-sandbox'] });
+    log('เบราว์เซอร์: Google Chrome ' + browser.version());
+  } catch (e) {
+    log('เปิด Google Chrome ไม่ได้ (' + String(e.message).split('\n')[0] + ') → ติดตั้ง Chromium ของ Playwright แทน');
+    require('child_process').execSync('npx playwright install --with-deps chromium', { stdio: 'inherit' });
+    browser = await chromium.launch({ args: ['--no-sandbox'] });
+    log('เบราว์เซอร์: Chromium ' + browser.version());
+  }
   const ctx = await browser.newContext({ locale: 'th-TH' });
   const page = await ctx.newPage();
 
