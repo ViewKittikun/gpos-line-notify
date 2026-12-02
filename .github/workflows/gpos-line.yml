@@ -27,17 +27,25 @@ jobs:
   run:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # ใช้ image ของ Playwright ที่มี Chromium + ไลบรารีที่ต้องใช้ติดตั้งไว้แล้ว → ไม่ต้องติดตั้งเบราว์เซอร์ใหม่ทุกรอบ (เร็วขึ้น ~30–60 วิ)
+    # เวอร์ชันต้องตรงกับ "playwright" ใน package.json (ตอนนี้ 1.65.2) — อัปเกรดเมื่อไหร่ให้แก้ทั้งสองที่
+    container:
+      image: mcr.microsoft.com/playwright:v1.65.2-noble
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-node@v4
+      - name: Cache node_modules
+        id: nm
+        uses: actions/cache@v4
         with:
-          node-version: '20'
+          path: node_modules
+          key: nm-${{ hashFiles('package-lock.json') }}
 
       - name: Install deps
-        run: |
-          npm install
-          npx playwright install --with-deps chromium
+        if: steps.nm.outputs.cache-hit != 'true'
+        run: npm ci --no-audit --no-fund
+        env:
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'   # เบราว์เซอร์มีใน image แล้ว
 
       - name: Run GPOS fetch
         env:
