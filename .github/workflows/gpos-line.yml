@@ -27,25 +27,27 @@ jobs:
   run:
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    # ใช้ image ของ Playwright ที่มี Chromium + ไลบรารีที่ต้องใช้ติดตั้งไว้แล้ว → ไม่ต้องติดตั้งเบราว์เซอร์ใหม่ทุกรอบ (เร็วขึ้น ~30–60 วิ)
-    # เวอร์ชันต้องตรงกับ "playwright" ใน package.json (ตอนนี้ 1.65.2) — อัปเกรดเมื่อไหร่ให้แก้ทั้งสองที่
-    container:
-      image: mcr.microsoft.com/playwright:v1.65.2-noble
+    # ไม่ใช้ container แล้ว: เครื่อง ubuntu ของ GitHub มี Google Chrome ติดตั้งไว้ → fetch_gpos.js เปิด Chrome ตัวนั้นเลย
+    # (ถ้าเปิดไม่ได้ สคริปต์จะติดตั้ง Chromium ของ Playwright เองอัตโนมัติ)
     steps:
       - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
 
       - name: Cache node_modules
         id: nm
         uses: actions/cache@v4
         with:
           path: node_modules
-          key: nm-${{ hashFiles('package-lock.json') }}
+          key: nm-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
 
       - name: Install deps
         if: steps.nm.outputs.cache-hit != 'true'
         run: npm ci --no-audit --no-fund
         env:
-          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'   # เบราว์เซอร์มีใน image แล้ว
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'   # ใช้ Google Chrome ของเครื่องแทน
 
       - name: Run GPOS fetch
         env:
