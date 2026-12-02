@@ -118,51 +118,30 @@ async function main() {
       });
     log('login สำเร็จ ✓  url =', page.url());
 
-    // ---------- 1.5) เลือกร้าน (choose_institution) เพื่อให้มี store context ----------
-    for (let attempt = 0; attempt < 3 && page.url().includes('choose_institution'); attempt++) {
-      log('อยู่หน้าเลือกร้าน — คลิกเลือก Nerd… (รอบ ' + (attempt + 1) + ')');
-      await page.waitForTimeout(1500);
-      // คลิกการ์ด/ปุ่มที่มีคำว่า Nerd (แบรนด์ หรือ ร้าน)
-      const clicked = await page.getByText(/Nerd/i).first().click({ timeout: 8000 }).then(() => true).catch(() => false);
-      if (!clicked) { await page.screenshot({ path: 'choose_failed.png', fullPage: true }); break; }
-      await page.waitForLoadState('networkidle', { timeout: 20000 }).catch(() => {});
-      await page.waitForTimeout(1500);
+    // ---------- 1.5) หน้าเลือกร้าน (choose_institution) ----------
+    // ใน CI คลิกเลือกร้านไม่เคยสำเร็จ แต่ replay ยังใช้ได้ (store ใส่ใน body เอง) → ลองครั้งเดียวแบบสั้นๆ ไม่ต้องรอ 3 รอบ
+    if (page.url().includes('choose_institution')) {
+      await page.getByText(/Nerd/i).first().click({ timeout: 2500 }).catch(() => {});
+      await page.waitForTimeout(800);
     }
-    log('store context พร้อม — url =', page.url());
+    log('ไปต่อ — url =', page.url());
 
-    // ---------- 2) เยี่ยมหน้ารายงานเพื่อกระตุ้นให้ยิง API ----------
-    log('เปิดหน้าสรุปยอดขายสินค้า…');
-    await page.goto(WEB + '/branch/reports_sales_details', { waitUntil: 'networkidle', timeout: 60000 });
-    await page.waitForTimeout(2500);
-
-    log('เปิดหน้าสต็อก…');
-    await page.goto(WEB + '/branch/stock_inventory', { waitUntil: 'networkidle', timeout: 60000 });
-    await page.waitForTimeout(2000);
-    // คลิกแท็บ "แจ้งเตือนสต็อก" เพื่อให้ยิงรายการสต็อกต่ำ + รอ response ของ queryInvSpuListManage
-    try {
-      const waitInv = page.waitForResponse(r => r.url().includes('queryInvSpuListManage'), { timeout: 15000 }).catch(()=>null);
-      await page.getByText(/แจ้งเตือนสต็อก/).first().click({ timeout: 8000 });
-      const r = await waitInv;
-      if (r) { try { captures['queryInvSpuListManage'] = captures['queryInvSpuListManage'] || {}; captures['queryInvSpuListManage'].lowStock = await r.json(); } catch(_){} }
-      await page.waitForTimeout(1500);
-    } catch (e) { log('  (คลิกแท็บแจ้งเตือนสต็อกไม่ได้: ' + e.message + ')'); }
-
-    // หน้าสรุปยอดขายตามใบเสร็จ → ดักแม่แบบ request ของรายการบิล + รายละเอียดบิล (ใช้ตอนเขียน NerdDoc 2027)
-    if (process.env.WRITE_SHEET === '1') {
-      log('เปิดหน้าสรุปยอดขายตามใบเสร็จ…');
-      await page.goto(WEB + '/branch/reports_sales_statistics', { waitUntil: 'networkidle', timeout: 60000 }).catch(() => {});
-      await page.waitForTimeout(2500);
-      try {
-        const waitDet = page.waitForResponse(r => r.url().includes('queryStoreOrderSettledInfo'), { timeout: 15000 }).catch(() => null);
-        await page.getByText('รายละเอียด', { exact: true }).first().click({ timeout: 4000 });
-        await waitDet;
-        await page.keyboard.press('Escape').catch(() => {});
-      } catch (e) { log('  (เปิดรายละเอียดบิลไม่ได้: ' + e.message + ')'); }
+    // ---------- 2) เยี่ยมหน้ารายงานเพื่อดักแม่แบบ request (headers + token) ----------
+    // รอแค่ service ที่ต้องใช้ตอบกลับ ไม่ต้องรอทั้งหน้าโหลดเสร็จ (networkidle + หน่วงเวลาเดิมเสียเวลาราว 30 วิ)
+    async function visit(path, svc, label) {
+      log('เปิด' + label + '…');
+      const t0 = Date.now();
+      const wait = page.waitForResponse(r => r.url().includes('serviceName=' + svc), { timeout: 25000 }).catch(() => null);
+      await page.goto(WEB + path, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(e => log('  goto ' + path + ':', e.message));
+      const r = await wait;
+      await page.waitForTimeout(300);   // ให้ handler เก็บ response เสร็จ
+      log('  ' + svc + (r ? ' ✓' : ' ไม่ตอบ') + ' (' + ((Date.now() - t0) / 1000).toFixed(1) + ' วิ)');
     }
-
-    log('เปิดหน้าสรุปยอดขายทั้งหมด…');
-    await page.goto(WEB + '/branch/reports_business_overview', { waitUntil: 'networkidle', timeout: 60000 });
-    await page.waitForTimeout(2500);
+    await visit('/branch/reports_sales_details', 'querySalesItemReport', 'หน้าสรุปยอดขายสินค้า');
+    await visit('/branch/stock_inventory', 'queryInvSpuListManage', 'หน้าสต็อก');
+    // รายการบิล / รายละเอียดบิล / ใบคืนเงิน สร้าง request จากแม่แบบ querySalesItemReport ได้เลย (templateFor) — ไม่ต้องเปิดหน้าใบเสร็จ
+    // ยอดขาย/กำไรรายวัน (queryBusinessTrendReport) ใช้แค่ใน gpos_raw.json สำหรับดีบัก → เปิดเฉพาะรอบสรุป LINE
+    if (process.env.SEND_LINE === '1') await visit('/branch/reports_business_overview', 'queryBusinessTrendReport', 'หน้าสรุปยอดขายทั้งหมด');
 
     // ---------- 3) REPLAY รายงานยอดขายด้วยช่วง "วันนี้" ----------
     // ใช้ headers+envelope จริงที่ดักได้ (มี token ครบ) แล้วแก้แค่วันที่
